@@ -1,5 +1,5 @@
 #define MyAppName "ResolveSync"
-#define MyAppVersion "1.4.1"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "Žiga Vodnjov Frelih (thekingziga)"
 #define MyAppURL "https://thekingziga.com"
 #define MyAppExeName "ResolveSync.exe"
@@ -21,7 +21,7 @@ LicenseFile=LICENSE
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=dist
-OutputBaseFilename=ResolveSync_Setup_v1.4.1
+OutputBaseFilename=ResolveSync_Setup_v1.5
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

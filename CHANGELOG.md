@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.0] - 2026-12-22 - Faster Sync & Better Support for Any Windows PC
+
+### Faster
+- **Project analysis:** each folder is listed once instead of once per clip (1,500 clips in one folder: 9.1 s to 1.1 s in a local benchmark).
+- **Small files:** files up to 32 MB transfer four at a time (200 files: 7.9 s to 1.6 s up, 7.5 s to 2.2 s down in a local benchmark). Large files still transfer one by one.
+- **Uploads:** files are sent in 1 MB blocks instead of 16 KB.
+- **Startup:** removed a Windows system query that took about a second. The app is about half the size because unused libraries are no longer bundled.
+- **File picker:** shows 40 files at a time with a "Show more" button. Search covers all files.
+
+### Better support for other PCs
+- **No D: drive:** new installs use `Videos\ResolveSync`, and footage from a missing drive goes to the download folder.
+- **Small or highly scaled screens:** the interface shrinks so all buttons stay visible.
+- **Main footage folder:** clips in `D:\DAVINCI` now use the same NAS folder on every PC. Existing default configs are updated automatically.
+- **Mapped mounts:** the app now offers a mount for media from a Windows drive or folder that only exists on the other PC.
+- **DaVinci Resolve in another location:** found through the Windows registry and on other drives.
+- **Long paths:** paths over 260 characters work on default Windows settings.
+- **Clear errors:** the app checks free disk space first and warns if the download drive is not connected.
+- Command windows no longer flash while the app checks for DaVinci Resolve.
+
+### Fixed
+- Incomplete downloads are rejected instead of saved as finished files.
+- A file referenced twice in a project is transferred once.
+
+---
+
 ## [1.4.1] - 2026-12-22 - Upload, Proxy & Size Mismatch Fixes
 
 ### Fixed

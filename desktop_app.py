@@ -30,6 +30,8 @@ if sys.platform == "win32":
     except Exception:
         pass
 
+import resolvesync  # noqa: F401  (first: speeds up the Windows version checks made by customtkinter)
+
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk, font as tkfont
 
@@ -44,6 +46,8 @@ try:
 except ImportError:
     # Try automatic pip install for stock macOS / remote workstations
     try:
+        if getattr(sys, "frozen", False):
+            raise RuntimeError("pip is not available in the packaged app")
         import subprocess
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--user", "customtkinter", "requests"])
         import customtkinter as _ctk
@@ -279,6 +283,7 @@ from resolvesync import (
     ResolveSyncApp,
     SFTPSyncEngine,
     SyncCancelledError,
+    drive_missing,
     get_debug_log_path,
     launch_davinci_resolve,
     set_debug_logging,
@@ -449,6 +454,66 @@ def get_default_download_dir() -> str:
     return os.path.expanduser("~/ResolveSync")
 
 
+def normalize_config(data: dict) -> bool:
+    """Adapts a loaded config to this computer. Returns True if anything changed."""
+    before = json.dumps(data, sort_keys=True)
+
+    # Always use the domain, never LAN addresses
+    srv = data.setdefault("server", {})
+    url = srv.get("server_url") or ""
+    if not url or "192.168." in url or "localhost" in url:
+        srv["server_url"] = srv["host"] = "http://thekingziga.com:5000"
+    if "192.168." in str(srv.get("alt_server_url") or ""):
+        srv["alt_server_url"] = None
+
+    pg = data.get("postgres") or {}
+    if "192.168." in str(pg.get("alt_host") or ""):
+        pg["alt_host"] = ""
+        pg["alt_port"] = None
+    if pg and ("192.168." in str(pg.get("host", "")) or not pg.get("host")):
+        pg["host"] = "thekingziga.com"
+        pg["port"] = 5432
+
+    # The default folder may be on a drive this computer does not have
+    if not data.get("sync_destination_confirmed") and (
+        not data.get("sync_root_folder") or drive_missing(data["sync_root_folder"])
+    ):
+        data["sync_root_folder"] = get_default_download_dir()
+
+    # Earlier default configs lacked the main footage rule, so clips in D:\\DAVINCI were
+    # searched for in a different NAS folder than the one the creator uploads to
+    rules = data.setdefault("path_mappings", [])
+    shipped = any(
+        r.get("name") == "Primary Footage Storage" and r.get("drp_prefix") == "D:\\Footage" and r.get("remote_prefix") == "/media"
+        for r in rules
+    )
+    has_main = any(str(r.get("drp_prefix", "")).replace("/", "\\").rstrip("\\").lower() == "d:\\davinci" for r in rules)
+    if shipped and not has_main:
+        rules.append({
+            "name": "Main Footage Pool",
+            "drp_prefix": "D:\\DAVINCI",
+            "local_prefix": "D:\\DAVINCI",
+            "remote_prefix": "/media",
+        })
+
+    return json.dumps(data, sort_keys=True) != before
+
+
+def fit_window(window, width: int, height: int, min_width: int = 0, min_height: int = 0, center: bool = False):
+    """Sizes a window so it never extends past the screen, whatever the resolution or scaling."""
+    scale = ctk.ScalingTracker.get_window_scaling(window) if HAS_CUSTOMTKINTER else 1.0
+    screen_w, screen_h = window.winfo_screenwidth(), window.winfo_screenheight()
+    max_w = int(screen_w / scale) - 20
+    max_h = int(screen_h / scale) - int(80 / scale) - 10  # title bar and taskbar
+    width, height = min(width, max_w), min(height, max_h)
+    geometry = f"{width}x{height}"
+    if center:
+        geometry += f"+{max(0, int((screen_w - width * scale) / 2))}+{max(0, int((screen_h - 80 - height * scale) / 2))}"
+    window.geometry(geometry)
+    if min_width:
+        window.minsize(min(min_width, width), min(min_height, height))
+
+
 # ---------------------------------------------------------------------------
 # DaVinci Setup & Mapping Tips Dialog
 # ---------------------------------------------------------------------------
@@ -459,8 +524,7 @@ class DaVinciTipsDialog(ctk.CTkToplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.title("💡 DaVinci Resolve Setup & Path Mapping Guide")
-        self.geometry("780x740")
-        self.minsize(720, 640)
+        fit_window(self, 780, 740, 720, 640)
         self.transient(parent)
         self.grab_set()
 
@@ -653,6 +717,25 @@ def calculate_mapped_mounts(paths: List[str], sync_root: str, is_win: bool) -> L
                         "sample_clip": fname,
                         "verified": exists,
                         "verified_path": v_file or loc,
+                    })
+
+            # Windows drive or folder that exists only on the other PC, once its media is downloaded here
+            m_drive = re.match(r'^([a-zA-Z]):/([^/]+)/', clean)
+            if m_drive:
+                d, top = m_drive.group(1).upper(), m_drive.group(2)
+                remote = f"{d}:\\" if drive_missing(f"{d}:") else f"{d}:\\{top}\\"
+                loc = os.path.join(norm_sync, d) + "\\" if drive_missing(f"{d}:") else os.path.join(norm_sync, d, top) + "\\"
+                k = f"win_{remote.lower()}"
+                if k not in seen and not os.path.exists(remote) and os.path.isdir(loc):
+                    seen.add(k)
+                    recs.append({
+                        "origin": f"Windows folder from another PC ({remote})",
+                        "origin_badge": f"🖥️ Windows {d}:",
+                        "remote": remote,
+                        "local": loc,
+                        "sample_clip": os.path.basename(clean),
+                        "verified": True,
+                        "verified_path": loc,
                     })
 
             # 2. Foreign macOS Volumes (e.g. /Volumes/ExtSSD/...)
@@ -1027,12 +1110,14 @@ class FileSelectionModalDialog(ctk.CTkToplevel):
         self.on_confirmed_callback = on_confirmed_callback
 
         self.title("📋 Select Files to Synchronize")
-        self.geometry("920x740")
-        self.minsize(780, 560)
+        fit_window(self, 920, 740, 780, 560)
         self.transient(parent)
         self.grab_set()
 
         # Track checkboxes: item_id -> (BooleanVar, item)
+        self.visible_limit = 40
+        self._search_job = None
+        self.more_button = None
         self.item_vars: Dict[int, Tuple[ctk.BooleanVar, MediaItem]] = {}
         for idx, item in enumerate(self.media_items):
             # Check by default if file needs action
@@ -1152,14 +1237,23 @@ class FileSelectionModalDialog(ctk.CTkToplevel):
         for w, _ in self.row_widgets:
             w.destroy()
         self.row_widgets.clear()
+        if self.more_button is not None:
+            self.more_button.destroy()
+            self.more_button = None
 
         query = self.search_entry.get().strip().lower()
 
+        matches = 0
         for idx, (var, item) in self.item_vars.items():
             fname = os.path.basename(item.local_path or item.drp_path)
             fpath = item.local_path or item.drp_path
 
             if query and query not in fname.lower() and query not in fpath.lower():
+                continue
+
+            # Drawing thousands of rows freezes the window; hidden rows keep their checkbox state
+            matches += 1
+            if matches > self.visible_limit:
                 continue
 
             row = ctk.CTkFrame(self.scroll_frame, fg_color="#1c1d24", corner_radius=6)
@@ -1246,7 +1340,28 @@ class FileSelectionModalDialog(ctk.CTkToplevel):
 
             self.row_widgets.append((row, idx))
 
+        hidden = matches - self.visible_limit
+        if hidden > 0:
+            self.more_button = ctk.CTkButton(
+                self.scroll_frame,
+                text=f"Show more ({hidden} files not shown, use search to narrow down)",
+                command=self._show_more,
+                fg_color="#374151",
+            )
+            self.more_button.pack(fill="x", padx=4, pady=8)
+
+    def _show_more(self):
+        self.visible_limit += 40
+        self._populate_rows()
+
     def _filter_display(self):
+        # Wait until typing pauses instead of redrawing on every key
+        if self._search_job is not None:
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(250, self._run_search)
+
+    def _run_search(self):
+        self._search_job = None
         self._populate_rows()
 
     def _clear_search(self):
@@ -1307,8 +1422,7 @@ class MappedMountsHelperDialog(ctk.CTkToplevel):
         self.pref_manager = DaVinciPreferencesManager()
 
         self.title("🗺️ DaVinci Resolve Mapped Mounts Assistant")
-        self.geometry("880x860")
-        self.minsize(800, 700)
+        fit_window(self, 880, 860, 800, 700)
         self.transient(parent)
         self.grab_set()
 
@@ -1671,8 +1785,8 @@ class SettingsDialog(ctk.CTkToplevel):
         self.suggested_dirs = suggested_dirs or []
 
         self.title("ResolveSync Settings - TrueNAS & Path Mappings")
-        self.geometry("680x720")
-        self.resizable(False, False)
+        fit_window(self, 680, 720)
+        self.resizable(False, True)
         self.transient(parent)
         self.grab_set()
 
@@ -1954,8 +2068,15 @@ class ResolveSyncAppGUI(ctk.CTk):
             ctk.set_default_color_theme("blue")
 
         self.title(f"ResolveSync v{__version__} - DaVinci Resolve Media Synchronizer ({OS_NAME})")
-        self.geometry("1180x880")
-        self.minsize(1060, 740)
+        if HAS_CUSTOMTKINTER:
+            # Shrink the interface on small or highly scaled screens so every button stays reachable
+            dpi = ctk.ScalingTracker.get_window_scaling(self)
+            factor = min((self.winfo_screenwidth() - 20) / dpi / 1080, (self.winfo_screenheight() - 90) / dpi / 750, 1.0)
+            if factor < 1.0:
+                factor = max(factor, 0.6)
+                ctk.set_widget_scaling(factor)
+                ctk.set_window_scaling(factor)
+        fit_window(self, 1180, 880, 1060, 740, center=True)
 
         # Window Icon
         for candidate_icon in [
@@ -2002,28 +2123,7 @@ class ResolveSyncAppGUI(ctk.CTk):
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                # Automatically upgrade local 192.168.x.x addresses to domain thekingziga.com
-                changed = False
-                srv = data.get("server", {})
-                curr_srv_url = srv.get("server_url", "")
-                if not curr_srv_url or "192.168." in curr_srv_url or "localhost" in curr_srv_url:
-                    srv["server_url"] = "http://thekingziga.com:5000"
-                    srv["host"] = "http://thekingziga.com:5000"
-                    data["server"] = srv
-                    changed = True
-                if "192.168." in str(srv.get("alt_server_url") or ""):
-                    srv["alt_server_url"] = None
-                    changed = True
-                pg = data.get("postgres", {})
-                if "192.168." in str(pg.get("alt_host") or ""):
-                    pg["alt_host"] = ""
-                    pg["alt_port"] = None
-                    changed = True
-                if pg and ("192.168." in str(pg.get("host", "")) or not pg.get("host")):
-                    pg["host"] = "thekingziga.com"
-                    pg["port"] = 5432
-                    data["postgres"] = pg
-                    changed = True
+                changed = normalize_config(data)
                 if changed:
                     try:
                         with open(CONFIG_FILE, "w", encoding="utf-8") as fp:
@@ -2048,6 +2148,7 @@ class ResolveSyncAppGUI(ctk.CTk):
                 try:
                     with open(c, "r", encoding="utf-8") as f:
                         data = json.load(f)
+                    normalize_config(data)
                     try:
                         with open(CONFIG_FILE, "w", encoding="utf-8") as fp:
                             json.dump(data, fp, indent=2)
@@ -2686,6 +2787,8 @@ class ResolveSyncAppGUI(ctk.CTk):
             return
         ts = time.strftime("%H:%M:%S")
         self.log_text.insert("end", f"[{ts}] {message}\n")
+        if int(self.log_text.index("end-1c").split(".")[0]) > 3000:
+            self.log_text.delete("1.0", "500.0")
         self.log_text.see("end")
 
     def _on_source_tab_changed(self, tab_name: str):
@@ -3269,6 +3372,16 @@ class ResolveSyncAppGUI(ctk.CTk):
             messagebox.showerror("No Project", "Please select a PostgreSQL project or browse a .drp file first.")
             return
 
+        destination = self.dest_folder_entry.get().strip()
+        if drive_missing(destination):
+            messagebox.showerror(
+                "Download Folder Not Available",
+                f"The download folder is on a drive this computer cannot find:\n\n{destination}\n\n"
+                "Connect the drive, or click 'Change Folder' and choose another location.",
+                parent=self,
+            )
+            return
+
         # Prompt on first-time sync to confirm or customize the media download destination
         if not self.config_data.get("sync_destination_confirmed"):
             cur_f = self.dest_folder_entry.get().strip() or self.config_data.get("sync_root_folder") or get_default_download_dir()
@@ -3422,9 +3535,10 @@ class ResolveSyncAppGUI(ctk.CTk):
         last_time = time.time()
         last_bytes = 0
         last_ui_time = 0
+        speed_str = ""
 
         def progress_cb(transferred: int, total: int, direction: str, filename: str):
-            nonlocal last_time, last_bytes, last_ui_time
+            nonlocal last_time, last_bytes, last_ui_time, speed_str
             now = time.time()
 
             # High-performance throttle: rate-limit UI updates to ~12.5 FPS (every 80ms)
@@ -3433,8 +3547,10 @@ class ResolveSyncAppGUI(ctk.CTk):
                 return
             last_ui_time = now
 
+            if transferred < last_bytes:  # next file started
+                last_bytes = 0
+                last_time = now
             dt = now - last_time
-            speed_str = ""
             if dt >= 0.5:
                 speed = (transferred - last_bytes) / dt
                 speed_str = f" @ {format_bytes(int(speed))}/s"
@@ -3496,6 +3612,14 @@ class ResolveSyncAppGUI(ctk.CTk):
                     "Synchronization skipped: None of the project clips exist on TrueNAS storage yet!\n\n"
                     "• If you are an editor downloading: The project creator must upload the footage to TrueNAS first.\n"
                     "• If you are the creator: Ensure your local footage folder is mapped in Settings so ResolveSync can upload it to TrueNAS."
+                ))
+            elif code == 5:
+                self.after(0, lambda: self.progress_lbl.configure(text="❌ Not enough disk space"))
+                self.after(0, lambda: messagebox.showerror(
+                    "Not Enough Disk Space",
+                    "There is not enough free space for the files to download. Nothing was transferred.\n\n"
+                    "Free up space, choose another folder with 'Change Folder', or use 'Select Files...' to download less. "
+                    "The log shows how much space is needed."
                 ))
             elif code == 2:
                 err_items = [i for i in getattr(sync_app, "media_items", []) if getattr(i, "status", "") in ("ERROR", "SIZE_MISMATCH")]

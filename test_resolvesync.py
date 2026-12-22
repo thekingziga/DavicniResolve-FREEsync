@@ -715,6 +715,129 @@ class TestHubTransfers(unittest.TestCase):
         self.assertIn("disk full", self.app.media_items[0].error_message)
 
 
+    def test_many_small_files_both_directions(self):
+        clips = [f"Q:\\Shoot\\c{i}.mov" for i in range(30)]
+        for i in range(30):
+            self._write(str(i).encode() * (i * 5000), self.local, f"c{i}.mov")  # c0 is empty
+        progress = []
+        code = self.app.run(file_paths=clips, progress_callback=lambda *a: progress.append(a))
+        self.assertEqual(code, 0)
+        self.assertEqual(progress[-1][0], progress[-1][1])
+        self.assertTrue(all(a[0] <= b[0] for a, b in zip(progress, progress[1:])))
+        for i in range(30):
+            expected = self._read(self.local, f"c{i}.mov")
+            self.assertEqual(self._read(self.media, "Shoot", f"c{i}.mov"), expected)
+            os.remove(os.path.join(self.local, f"c{i}.mov"))
+        self.assertEqual(self.app.run(file_paths=clips), 0)
+        self.assertEqual(self._read(self.local, "c29.mov"), b"29" * 145000)
+
+    def test_large_and_small_files_together(self):
+        from unittest.mock import patch
+        clips = [f"Q:\\Shoot\\{n}.mov" for n in ("s1", "s2", "big")]
+        for name, size in (("s1", 10), ("s2", 20), ("big", 5000)):
+            self._write(b"x" * size, self.media, "Shoot", name + ".mov")
+        with patch("resolvesync.SMALL_FILE_LIMIT", 1000):
+            self.assertEqual(self.app.run(file_paths=clips), 0)
+        self.assertEqual(len(self._read(self.local, "big.mov")), 5000)
+
+    def test_same_file_referenced_twice_is_sent_once(self):
+        self._write(b"data", self.local, "a.mov")
+        self.assertEqual(self.app.run(file_paths=["Q:\\Shoot\\a.mov", "Q:/Shoot/a.mov"]), 0)
+        self.assertEqual(self.requests.count(("POST", "/api/media/upload")), 1)
+
+    def test_cancel_during_parallel_transfer_leaves_no_partial_files(self):
+        clips = [f"Q:\\Shoot\\c{i}.mov" for i in range(20)]
+        for i in range(20):
+            self._write(b"z" * 3_000_000, self.media, "Shoot", f"c{i}.mov")
+        started = []
+        code = self.app.run(
+            file_paths=clips,
+            progress_callback=lambda *a: started.append(1),
+            is_cancelled=lambda: bool(started),
+        )
+        self.assertEqual(code, 130)
+        self.assertEqual([f for f in os.listdir(self.local) if f.endswith(".part")], [])
+        self.assertLess(len(os.listdir(self.local)), 20)
+
+    def test_not_enough_disk_space_stops_before_transfer(self):
+        from unittest.mock import patch
+        self._write(b"12345", self.media, "Shoot", "a.mov")
+        with patch("resolvesync.free_disk_space", return_value=4):
+            self.assertEqual(self.app.run(file_paths=self.clip), 5)
+        self.assertEqual(os.listdir(self.local), [])
+
+    def test_incomplete_download_is_rejected(self):
+        from resolvesync import HTTPServerSyncEngine
+        self._write(b"12345", self.media, "Shoot", "a.mov")
+        engine = HTTPServerSyncEngine(self.app.config["server"]["server_url"])
+        target = os.path.join(self.local, "a.mov")
+        with self.assertRaises(IOError):
+            engine.download_file("/media/Shoot/a.mov", target, expected_size=99)
+        self.assertEqual(os.listdir(self.local), [])
+
+    def test_paths_over_260_characters(self):
+        deep = "\\".join(["folder_with_a_long_name_" + str(i) * 20 for i in range(6)])
+        clip = f"Q:\\Shoot\\{deep}\\a.mov"
+        self.app.mapper.rules[0].remote_prefix = "/media/S"
+        remote = os.path.join(self.media, "S", *deep.split("\\"), "a.mov")
+        from resolvesync import long_path
+        self._write(b"deep", long_path(remote))
+        self.assertEqual(self.app.run(file_paths=[clip], mode="download"), 0)
+        items = self.app.analyze_inventory(file_paths=[clip], check_remote=False)
+        self.assertGreater(len(items[0].local_path), 260)
+        self.assertTrue(items[0].local_exists)
+
+
+class TestOtherWindowsPCs(unittest.TestCase):
+    """Behaviour on computers that do not match the creator's drive layout."""
+
+    def _normalized(self, data, missing=True):
+        from unittest.mock import patch
+        import desktop_app
+        with patch.object(desktop_app, "drive_missing", return_value=missing), \
+                patch.object(desktop_app, "get_default_download_dir", return_value="C:\\Users\\x\\Videos\\ResolveSync"):
+            desktop_app.normalize_config(data)
+        return data
+
+    def test_fresh_install_without_d_drive(self):
+        with open("config.example.json", encoding="utf-8") as f:
+            cfg = self._normalized(json.load(f))
+        self.assertEqual(cfg["sync_root_folder"], "C:\\Users\\x\\Videos\\ResolveSync")
+
+    def test_chosen_folder_is_never_replaced(self):
+        cfg = self._normalized({"sync_root_folder": "E:\\SSD", "sync_destination_confirmed": True})
+        self.assertEqual(cfg["sync_root_folder"], "E:\\SSD")
+
+    def test_old_default_config_gains_main_footage_rule_once(self):
+        old = {"path_mappings": [{"name": "Primary Footage Storage", "drp_prefix": "D:\\Footage",
+                                  "local_prefix": "D:\\Footage", "remote_prefix": "/media"}]}
+        cfg = self._normalized(self._normalized(old))
+        self.assertEqual([r["drp_prefix"] for r in cfg["path_mappings"]], ["D:\\Footage", "D:\\DAVINCI"])
+        self.assertEqual(self._normalized({"path_mappings": []})["path_mappings"], [])
+
+    def test_rule_on_missing_drive_uses_download_folder(self):
+        from unittest.mock import patch
+        rule = PathMappingRule("Main", "D:\\DAVINCI", "D:\\DAVINCI", "/media")
+        with tempfile.TemporaryDirectory() as root:
+            mapper = PathMapper([rule], auto_fallback=True, sync_root=root)
+            with patch("resolvesync.drive_missing", return_value=True):
+                local, remote, _ = mapper.map_path("D:\\DAVINCI\\day1\\not_here.mov")
+            self.assertEqual(remote, "/media/day1/not_here.mov")
+            self.assertEqual(local, os.path.join(root, "D", "DAVINCI", "day1", "not_here.mov"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths")
+    def test_mount_suggested_for_missing_windows_drive(self):
+        from desktop_app import calculate_mapped_mounts
+        letter = next(c for c in "ZYXWVUTSRQP" if not os.path.exists(f"{c}:\\"))
+        clip = f"{letter}:\\Footage\\a.mov"
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(calculate_mapped_mounts([clip], root, True), [])
+            os.makedirs(os.path.join(root, letter, "Footage"))
+            recs = calculate_mapped_mounts([clip], root, True)
+        self.assertEqual([(r["remote"], r["local"]) for r in recs],
+                         [(f"{letter}:\\", os.path.join(os.path.normpath(root), letter) + "\\")])
+
+
 class TestDomainOnlyConfig(unittest.TestCase):
     def test_saved_lan_addresses_are_migrated(self):
         from unittest.mock import patch

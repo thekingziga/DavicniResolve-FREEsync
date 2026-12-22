@@ -15,6 +15,12 @@
   "sync_root_folder": "D:\\DAVINCI",
   "path_mappings": [
     {
+      "name": "Main Footage Pool",
+      "drp_prefix": "D:\\DAVINCI",
+      "local_prefix": "D:\\DAVINCI",
+      "remote_prefix": "/media"
+    },
+    {
       "name": "Primary Footage Storage",
       "drp_prefix": "D:\\Footage",
       "local_prefix": "D:\\Footage",
