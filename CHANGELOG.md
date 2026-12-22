@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.1] - 2026-12-22 - Upload, Proxy & Size Mismatch Fixes
+
+### Fixed
+- **Uploads reported as failed:** each file was sent to the Hub twice and the second attempt crashed, so successful uploads ended with exit code 2. Files are now sent once.
+- **Files with different sizes were ignored:** the app reported "fully synchronized" when the local and NAS copies differed in size. These files are now listed as a warning (exit code 2). They are not transferred automatically, so no footage is overwritten.
+- **NAS-only proxies downloaded to the wrong folder:** they are now saved in the `Proxy` folder beside the original clip, where DaVinci Resolve looks for them. Proxies in the download folder also map back to the correct NAS folder.
+- **Missing failure popup:** the list of files that failed, with reasons, is now shown after a sync.
+- **Local IP addresses in Settings:** defaults and labels now use `thekingziga.com`. Saved `192.168.x.x` fallback addresses are removed at startup, and key imports no longer add them.
+
+### Added
+- End-to-end transfer tests against a real local Hub server.
+
+---
+
 ## [1.4.0] - 2026-11-09 - Direct Domain Networking, Instant App Launch & Transfer Engine Reliability
 
 ### Added

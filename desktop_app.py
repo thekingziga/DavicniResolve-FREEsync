@@ -1036,7 +1036,7 @@ class FileSelectionModalDialog(ctk.CTkToplevel):
         self.item_vars: Dict[int, Tuple[ctk.BooleanVar, MediaItem]] = {}
         for idx, item in enumerate(self.media_items):
             # Check by default if file needs action
-            needs_action = item.status in ("NEEDS_DOWNLOAD", "NEEDS_UPLOAD", "SIZE_MISMATCH")
+            needs_action = item.status in ("NEEDS_DOWNLOAD", "NEEDS_UPLOAD")
             self.item_vars[idx] = (ctk.BooleanVar(value=needs_action), item)
 
         self._build_ui()
@@ -1200,12 +1200,12 @@ class FileSelectionModalDialog(ctk.CTkToplevel):
             elif st == "SYNCED":
                 st_text = "✓ In Sync"
                 st_color = "#10b981"
-            elif item.local_exists:
-                st_text = "✓ Local Exists"
-                st_color = "#059669"
             elif st == "SIZE_MISMATCH":
                 st_text = "⚠️ Size Mismatch"
                 st_color = "#d97706"
+            elif item.local_exists:
+                st_text = "✓ Local Exists"
+                st_color = "#059669"
             elif st == "UNMAPPED":
                 st_text = "⚠️ Unmapped"
                 st_color = "#dc2626"
@@ -1687,10 +1687,10 @@ class SettingsDialog(ctk.CTkToplevel):
         lbl.pack(anchor="w", pady=(0, 10))
 
         srv = self.config_data.get("server", {})
-        default_url = srv.get("server_url") or srv.get("url") or (srv.get("host") if str(srv.get("host", "")).startswith("http") else "http://192.168.1.3:5000")
-        alt_default_url = srv.get("alt_server_url") or "http://thekingziga.com:5000"
-        self.url_entry = self._create_field(container, "TrueNAS Hub URL (Local LAN):", default_url)
-        self.alt_url_entry = self._create_field(container, "TrueNAS Hub URL (Remote WAN / Fallback):", alt_default_url)
+        default_url = srv.get("server_url") or srv.get("url") or (srv.get("host") if str(srv.get("host", "")).startswith("http") else "http://thekingziga.com:5000")
+        alt_default_url = srv.get("alt_server_url") or ""
+        self.url_entry = self._create_field(container, "TrueNAS Hub URL:", default_url)
+        self.alt_url_entry = self._create_field(container, "Fallback Hub URL (Optional):", alt_default_url)
 
         # Test Connection Button
         btn_test = ctk.CTkButton(container, text="🔌 Test TrueNAS Hub Connection", command=self._test_connection, fg_color="#374151")
@@ -1724,10 +1724,10 @@ class SettingsDialog(ctk.CTkToplevel):
         ctk.CTkLabel(container, text=pg_desc, font=ctk.CTkFont(size=11), text_color="#9ca3af", wraplength=600, justify="left").pack(anchor="w", pady=(0, 10))
 
         pg = self.config_data.get("postgres", {})
-        self.pg_host = self._create_field(container, "PostgreSQL Host / IP:", pg.get("host", "192.168.69.29"))
-        self.pg_port = self._create_field(container, "Port (Local LAN):", str(pg.get("port", 5432)))
-        self.pg_alt_host = self._create_field(container, "Fallback Host (WAN / Domain):", pg.get("alt_host", "thekingziga.com"))
-        self.pg_alt_port = self._create_field(container, "Port (Fallback / WAN):", str(pg.get("alt_port", 12345)))
+        self.pg_host = self._create_field(container, "PostgreSQL Host:", pg.get("host") or "thekingziga.com")
+        self.pg_port = self._create_field(container, "PostgreSQL Port:", str(pg.get("port", 5432)))
+        self.pg_alt_host = self._create_field(container, "Fallback Host (Optional):", pg.get("alt_host") or "")
+        self.pg_alt_port = self._create_field(container, "Fallback Port (Optional):", str(pg.get("alt_port") or ""))
         self.pg_db = self._create_field(container, "Database Name:", pg.get("dbname", "main"))
         self.pg_user = self._create_field(container, "Database User:", pg.get("user", "main"))
         self.pg_pass = self._create_field(container, "Database Password:", pg.get("password", "12345"), show="*")
@@ -1834,13 +1834,13 @@ class SettingsDialog(ctk.CTkToplevel):
             self._render_rules()
 
     def _test_connection(self):
-        self.test_status_lbl.configure(text="Connecting to TrueNAS Hub (testing LAN & WAN)...", text_color="#9ca3af")
+        self.test_status_lbl.configure(text="Connecting to TrueNAS Hub...", text_color="#9ca3af")
         self.update_idletasks()
 
         server_url = self.url_entry.get().strip()
         alt_url = self.alt_url_entry.get().strip()
         if not server_url and not alt_url:
-            self.test_status_lbl.configure(text="Please enter a valid TrueNAS URL (e.g. http://192.168.1.3:5000 or http://thekingziga.com:5000)", text_color="#ef4444")
+            self.test_status_lbl.configure(text="Please enter a valid TrueNAS URL (e.g. http://thekingziga.com:5000)", text_color="#ef4444")
             return
 
         def run_test():
@@ -1876,9 +1876,9 @@ class SettingsDialog(ctk.CTkToplevel):
                     hub_candidate = f"http://{key_host}:5000"
                     curr_url = self.url_entry.get().strip()
                     if not curr_url or "192.168.1.100" in curr_url or ("192.168." in curr_url and not key_host.startswith("192.168.")):
-                        self.alt_url_entry.delete(0, "end"); self.alt_url_entry.insert(0, curr_url if curr_url else "")
+                        self.alt_url_entry.delete(0, "end")
                         self.url_entry.delete(0, "end"); self.url_entry.insert(0, hub_candidate)
-                    else:
+                    elif hub_candidate != curr_url and not key_host.startswith("192.168."):
                         self.alt_url_entry.delete(0, "end"); self.alt_url_entry.insert(0, hub_candidate)
 
                 self.pg_status_lbl.configure(text=f"✓ Loaded credentials from {os.path.basename(fpath)}", text_color="#10b981")
@@ -2011,7 +2011,14 @@ class ResolveSyncAppGUI(ctk.CTk):
                     srv["host"] = "http://thekingziga.com:5000"
                     data["server"] = srv
                     changed = True
+                if "192.168." in str(srv.get("alt_server_url") or ""):
+                    srv["alt_server_url"] = None
+                    changed = True
                 pg = data.get("postgres", {})
+                if "192.168." in str(pg.get("alt_host") or ""):
+                    pg["alt_host"] = ""
+                    pg["alt_port"] = None
+                    changed = True
                 if pg and ("192.168." in str(pg.get("host", "")) or not pg.get("host")):
                     pg["host"] = "thekingziga.com"
                     pg["port"] = 5432
@@ -2780,9 +2787,9 @@ class ResolveSyncAppGUI(ctk.CTk):
                                         curr_url = curr_srv.get("server_url", "").strip()
                                         new_hub_url = f"http://{key_host}:5000"
                                         if not curr_url or "192.168.1.100" in curr_url or ("192.168." in curr_url and not key_host.startswith("192.168.")):
-                                            curr_srv["alt_server_url"] = curr_url if curr_url else None
+                                            curr_srv["alt_server_url"] = None
                                             curr_srv["server_url"] = new_hub_url
-                                        elif curr_url != new_hub_url and not curr_srv.get("alt_server_url"):
+                                        elif curr_url != new_hub_url and not key_host.startswith("192.168.") and not curr_srv.get("alt_server_url"):
                                             curr_srv["alt_server_url"] = new_hub_url
                                         curr_srv["host"] = curr_srv.get("server_url", new_hub_url)
                                         self.config_data["server"] = curr_srv
@@ -2881,9 +2888,9 @@ class ResolveSyncAppGUI(ctk.CTk):
                     new_hub_url = f"http://{key_host}:5000"
 
                     if not curr_url or "192.168.1.100" in curr_url or ("192.168." in curr_url and not key_host.startswith("192.168.")):
-                        curr_srv["alt_server_url"] = curr_url if curr_url else None
+                        curr_srv["alt_server_url"] = None
                         curr_srv["server_url"] = new_hub_url
-                    elif curr_url != new_hub_url and not curr_srv.get("alt_server_url"):
+                    elif curr_url != new_hub_url and not key_host.startswith("192.168.") and not curr_srv.get("alt_server_url"):
                         curr_srv["alt_server_url"] = new_hub_url
                     curr_srv["host"] = curr_srv.get("server_url", new_hub_url)
                     self.config_data["server"] = curr_srv
@@ -3302,8 +3309,8 @@ class ResolveSyncAppGUI(ctk.CTk):
 
         items_to_action = [
             it for it in self.media_items
-            if (mode in ("download", "sync") and it.status in ("NEEDS_DOWNLOAD", "SIZE_MISMATCH"))
-            or (mode in ("upload", "sync") and it.status in ("NEEDS_UPLOAD", "SIZE_MISMATCH"))
+            if (mode in ("download", "sync") and it.status == "NEEDS_DOWNLOAD")
+            or (mode in ("upload", "sync") and it.status == "NEEDS_UPLOAD")
         ]
         count = len(items_to_action) if items_to_action else len(self.media_items)
         total_bytes = sum(i.file_size_remote or i.file_size_local or 0 for i in (items_to_action or self.media_items))
@@ -3491,17 +3498,17 @@ class ResolveSyncAppGUI(ctk.CTk):
                     "• If you are the creator: Ensure your local footage folder is mapped in Settings so ResolveSync can upload it to TrueNAS."
                 ))
             elif code == 2:
-                err_items = [i for i in getattr(sync_app, "media_items", []) if getattr(i, "status", "") == "ERROR"]
+                err_items = [i for i in getattr(sync_app, "media_items", []) if getattr(i, "status", "") in ("ERROR", "SIZE_MISMATCH")]
                 err_details = "\n".join(f"• {os.path.basename(i.local_path or i.drp_path)}: {i.error_message}" for i in err_items[:5]) if err_items else ""
-                msg = f"⚠️ Synchronization finished with errors (Exit code: 2)."
+                msg = f"⚠️ Synchronization finished with warnings or errors (Exit code: 2)."
                 if err_details:
-                    msg += f"\nFailed items:\n{err_details}"
+                    msg += f"\nItems not synced:\n{err_details}"
                 self.after(0, lambda m=msg: self._log(m))
                 self.after(0, lambda: self.progress_lbl.configure(text="Sync finished with warnings/errors (code 2)"))
                 if err_details:
                     self.after(0, lambda d=err_details: messagebox.showwarning(
                         "Sync Incomplete",
-                        f"One or more files could not be transferred:\n\n{d}\n\nCheck logs for full diagnostic details."
+                        f"One or more files were not synced:\n\n{d}\n\nCheck logs for full diagnostic details."
                     ))
             else:
                 self.after(0, lambda: self._log(f"Sync finished with warnings (Exit code: {code})."))

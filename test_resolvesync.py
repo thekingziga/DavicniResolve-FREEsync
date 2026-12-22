@@ -610,5 +610,129 @@ class TestProxyAndLauncher(unittest.TestCase):
         self.assertTrue(local_p.endswith("Footage\\Clip1.mov") or local_p.endswith("Footage/Clip1.mov"))
 
 
+class TestHubTransfers(unittest.TestCase):
+    """End-to-end transfers against a real local Hub server using temporary folders."""
+
+    def setUp(self):
+        try:
+            import web_server
+            from werkzeug.serving import make_server
+        except ImportError:
+            self.skipTest("Flask is not installed")
+        import threading
+        from unittest.mock import patch
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.media = os.path.join(tmp.name, "media")
+        self.local = os.path.join(tmp.name, "local")
+        os.makedirs(self.media)
+        os.makedirs(self.local)
+
+        root_patch = patch.object(web_server, "MEDIA_ROOT", self.media)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+
+        self.requests = []
+
+        def wsgi(environ, start_response):
+            self.requests.append((environ["REQUEST_METHOD"], environ["PATH_INFO"]))
+            return web_server.app(environ, start_response)
+
+        server = make_server("127.0.0.1", 0, wsgi, threaded=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        cfg_path = os.path.join(tmp.name, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "server": {"server_url": f"http://127.0.0.1:{server.server_port}"},
+                "path_mappings": [{
+                    "name": "Test", "drp_prefix": "Q:\\Shoot",
+                    "local_prefix": self.local, "remote_prefix": "/media/Shoot",
+                }],
+            }, f)
+        self.app = ResolveSyncApp(config_path=cfg_path)
+        self.clip = ["Q:\\Shoot\\a.mov"]
+
+    @staticmethod
+    def _write(data, *parts):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+
+    @staticmethod
+    def _read(*parts):
+        with open(os.path.join(*parts), "rb") as f:
+            return f.read()
+
+    def test_upload_succeeds_with_single_request(self):
+        data = os.urandom(3_000_000)
+        self._write(data, self.local, "a.mov")
+        self.assertEqual(self.app.run(file_paths=self.clip), 0)
+        self.assertEqual(self._read(self.media, "Shoot", "a.mov"), data)
+        self.assertEqual(self.requests.count(("POST", "/api/media/upload")), 1)
+
+    def test_size_mismatch_is_reported_and_not_overwritten(self):
+        self._write(b"local version", self.local, "a.mov")
+        self._write(b"nas", self.media, "Shoot", "a.mov")
+        messages = []
+        self.assertEqual(self.app.run(file_paths=self.clip, log_callback=messages.append), 2)
+        self.assertTrue(any("differ in size" in m for m in messages))
+        self.assertFalse(any("fully synchronized" in m for m in messages))
+        self.assertEqual([i.status for i in self.app.media_items], ["SIZE_MISMATCH"])
+        self.assertEqual(self._read(self.local, "a.mov"), b"local version")
+        self.assertEqual(self._read(self.media, "Shoot", "a.mov"), b"nas")
+
+    def test_remote_proxy_downloads_beside_original_and_stays_synced(self):
+        self._write(b"original", self.media, "Shoot", "a.mov")
+        self._write(b"proxy", self.media, "Shoot", "Proxy", "a.mov")
+        self.assertEqual(self.app.run(file_paths=self.clip), 0)
+        self.assertEqual(self._read(self.local, "Proxy", "a.mov"), b"proxy")
+        items = self.app.analyze_inventory(file_paths=self.clip)
+        self.assertEqual([i.status for i in items], ["SYNCED", "SYNCED"])
+
+    def test_auto_mapped_proxy_is_not_reuploaded_elsewhere(self):
+        """A proxy in the download folder must map back to its original's NAS folder."""
+        self.app.mapper = PathMapper([], auto_fallback=True, sync_root=self.local)
+        self._write(b"original", self.media, "Q", "Shoot", "a.mov")
+        self._write(b"proxy", self.media, "Q", "Shoot", "Proxy", "a.mov")
+        self.assertEqual(self.app.run(file_paths=self.clip, sync_root=self.local), 0)
+        items = self.app.analyze_inventory(file_paths=self.clip, sync_root=self.local)
+        self.assertEqual([i.status for i in items], ["SYNCED", "SYNCED"])
+        self.assertEqual(items[1].remote_path, "/media/Q/Shoot/Proxy/a.mov")
+
+    def test_failed_items_are_exposed_with_reason(self):
+        from unittest.mock import patch
+        from resolvesync import HTTPServerSyncEngine
+        self._write(b"x", self.local, "a.mov")
+        with patch.object(HTTPServerSyncEngine, "upload_file", side_effect=IOError("disk full")):
+            self.assertEqual(self.app.run(file_paths=self.clip), 2)
+        self.assertEqual(self.app.media_items[0].status, "ERROR")
+        self.assertIn("disk full", self.app.media_items[0].error_message)
+
+
+class TestDomainOnlyConfig(unittest.TestCase):
+    def test_saved_lan_addresses_are_migrated(self):
+        from unittest.mock import patch
+        import desktop_app
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "server": {"server_url": "http://thekingziga.com:5000", "alt_server_url": "http://192.168.1.3:5000"},
+                    "postgres": {"host": "192.168.69.29", "alt_host": "192.168.69.29", "alt_port": 5432},
+                }, f)
+            with patch.object(desktop_app, "CONFIG_FILE", path):
+                desktop_app.ResolveSyncAppGUI._load_config(None)
+            with open(path, encoding="utf-8") as f:
+                saved = f.read()
+        self.assertNotIn("192.168.", saved)
+        self.assertIn("thekingziga.com", saved)
+
+
 if __name__ == "__main__":
     unittest.main()

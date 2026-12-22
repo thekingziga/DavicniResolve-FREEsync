@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 
 class SyncCancelledError(Exception):
@@ -1392,14 +1392,6 @@ class HTTPServerSyncEngine:
             resp = requests.post(url, params=params, headers=headers, data=reader, stream=True, timeout=300)
             if resp.status_code != 200:
                 raise IOError(f"Upload to TrueNAS server failed (HTTP {resp.status_code}): {resp.text}")
-        except SyncCancelledError:
-            raise
-        finally:
-            reader.close()
-        try:
-            resp = requests.post(url, params=params, headers=headers, data=reader, stream=True, timeout=300)
-            if resp.status_code != 200:
-                raise IOError(f"Upload to TrueNAS server failed (HTTP {resp.status_code}): {resp.text}")
         finally:
             reader.close()
             if pbar is not None:
@@ -1717,7 +1709,7 @@ class DaVinciPostgresReader:
         self.password = password
         self.dbname = dbname
         self.alt_host = alt_host
-        self.alt_port = int(alt_port) if alt_port else (12345 if alt_host and "thekingziga" in alt_host else 5432)
+        self.alt_port = int(alt_port) if alt_port else 5432
         self.timeout = timeout
 
     @classmethod
@@ -2420,7 +2412,12 @@ class ResolveSyncApp:
                 if p_loc in seen_local:
                     continue
                 seen_local.add(p_loc)
-                _, p_rem, p_rule = self.mapper.map_path(p_loc, sync_root=active_sync_root)
+                # Keep the proxy beside its original on the NAS. Mapping p_loc on its own would
+                # point elsewhere when the original lives in the download folder.
+                p_rem = None
+                if orig_item.remote_path:
+                    rel = os.path.relpath(p_loc, os.path.dirname(orig_item.local_path)).replace("\\", "/")
+                    p_rem = posixpath.join(posixpath.dirname(orig_item.remote_path), rel)
                 p_item = MediaItem(
                     drp_path=p_loc,
                     local_path=p_loc,
@@ -2428,7 +2425,7 @@ class ResolveSyncApp:
                     is_proxy=True,
                     local_exists=True,
                     file_size_local=os.path.getsize(p_loc) if os.path.exists(p_loc) else 0,
-                    matched_rule=p_rule.name if p_rule else orig_item.matched_rule,
+                    matched_rule=orig_item.matched_rule,
                     proxy_path=p_loc,
                 )
                 orig_item.proxy_path = p_loc
@@ -2499,8 +2496,12 @@ class ResolveSyncApp:
                         info = results.get(cand_p, {})
                         if info.get("exists"):
                             seen_remotes.add(cand_p)
-                            cand_local, _, cand_rule = self.mapper.map_path(cand_p, sync_root=active_sync_root)
-                            loc_exists = os.path.exists(cand_local) if cand_local else False
+                            # Place the proxy beside its original so DaVinci Resolve can find it
+                            rel = posixpath.relpath(cand_p, posixpath.dirname(parent_item.remote_path))
+                            cand_local = os.path.normpath(
+                                os.path.join(os.path.dirname(parent_item.local_path), *rel.split("/"))
+                            )
+                            loc_exists = os.path.exists(cand_local)
                             p_item = MediaItem(
                                 drp_path=cand_p,
                                 local_path=cand_local,
@@ -2511,7 +2512,7 @@ class ResolveSyncApp:
                                 file_size_remote=info.get("size", 0),
                                 file_size_local=os.path.getsize(cand_local) if loc_exists else 0,
                                 status="SYNCED" if loc_exists else "NEEDS_DOWNLOAD",
-                                matched_rule=cand_rule.name if cand_rule else parent_item.matched_rule,
+                                matched_rule=parent_item.matched_rule,
                                 proxy_path=cand_local if loc_exists else cand_p,
                             )
                             parent_item.proxy_path = p_item.proxy_path
@@ -2627,7 +2628,11 @@ class ResolveSyncApp:
             ]
             emit(f"✓ Selective Sync: Filtered to {len(items)} selected file(s).")
 
+        self.media_items = items
+
         unmapped = [i for i in items if i.status == "UNMAPPED"]
+        # Never overwritten automatically: we cannot know which side holds the correct footage
+        mismatched = [] if force else [i for i in items if i.status == "SIZE_MISMATCH"]
         synced = [i for i in items if i.status == "SYNCED"]
         to_download = [i for i in items if i.status == "NEEDS_DOWNLOAD" or (force and i.remote_exists)]
         to_upload = [i for i in items if i.status == "NEEDS_UPLOAD" or (force and i.local_exists)]
@@ -2640,6 +2645,13 @@ class ResolveSyncApp:
                 logger.warning(f"  Unmapped DRP path: {item.drp_path}")
                 emit(f"  • Unmapped: {item.drp_path}")
 
+        if mismatched:
+            logger.warning(f"{len(mismatched)} file(s) differ in size between this computer and the NAS.")
+            emit(f"⚠️ {len(mismatched)} file(s) differ in size between this computer and the NAS. They were NOT synced, to avoid overwriting footage:")
+            for item in mismatched:
+                item.error_message = f"Size differs (local {item.file_size_local:,} bytes, NAS {item.file_size_remote:,} bytes)"
+                emit(f"  • {os.path.basename(item.local_path or item.drp_path)}: {item.error_message}")
+
         print("-" * 65)
         print(f"Total Media Items:        {len(items)}")
         print(f"Already Synced (Both):    {len(synced)}")
@@ -2649,6 +2661,8 @@ class ResolveSyncApp:
             print(f"Missing Everywhere:       {len(missing_both)} [!]")
         if unmapped:
             print(f"Unmapped Rules:           {len(unmapped)}")
+        if mismatched:
+            print(f"Different Sizes:          {len(mismatched)} [!]")
         print("-" * 65)
 
         # Filter actions according to active mode
@@ -2675,6 +2689,8 @@ class ResolveSyncApp:
                 logger.warning(msg)
                 emit(msg)
                 return 4 if not dry_run else 0
+            if mismatched:
+                return 2
             logger.info("All media files are fully synchronized! Nothing to transfer.")
             emit("✓ All media files are fully synchronized! Nothing to transfer.")
             return 0
@@ -2863,9 +2879,11 @@ class ResolveSyncApp:
             print(f"Missing on Both Sides:      {len(missing_both)} [!]")
         if unmapped:
             print(f"Unmapped Rules:             {len(unmapped)}")
+        if mismatched:
+            print(f"Different Sizes (skipped):  {len(mismatched)} [!]")
         print("=" * 65)
 
-        if failed_downloads > 0 or failed_uploads > 0 or unmapped:
+        if failed_downloads > 0 or failed_uploads > 0 or unmapped or mismatched:
             return 2
 
         print("\nAll operations completed successfully!\n")
